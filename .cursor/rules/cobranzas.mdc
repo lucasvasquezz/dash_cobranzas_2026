@@ -1,0 +1,962 @@
+---
+description: Reglas del proyecto Dashboard de Cobranzas Canon Chile - Houm
+globs: ["**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx"]
+alwaysApply: true
+---
+
+# Dashboard Cobranzas Canon Chile · Houm
+
+## Proyecto
+
+Dashboard web para visualizar la gestión de Cobranzas de Canon (arriendo) en Chile.
+Audiencia: supervisores y líderes del equipo Canon Chile (vista agregada).
+
+**Repo gemelo de referencia:** `dash_salidas` (mismo stack, mismas convenciones, mismo branding).
+
+## Stack técnico
+
+- **Framework:** Next.js 16.1.6 (App Router) + React 19.2.3
+- **Lenguaje:** TypeScript estricto
+- **Estilos:** Tailwind CSS v4 (con `@tailwindcss/postcss`)
+- **UI:** shadcn/ui sobre Tailwind
+- **Gráficos:** Recharts ^3.8.0
+- **Iconos:** lucide-react ^0.577.0
+- **Fechas:** date-fns ^4.1.0
+- **Lectura datos:** googleapis ^171.4.0 (Google Sheets API v4 vía Service Account)
+- **Auth:** @auth0/nextjs-auth0 ^4.16.0 (dominio `auth.houm.com`, restringido a `@houm.com`)
+- **Fallback:** `xlsx` ^0.18.5 (SheetJS, solo si Sheets API falla)
+- **Deploy:** Vercel · revalidación diaria (`export const revalidate = 86400`)
+- **Node:** 20+
+
+### Cambios importantes Next.js 16 vs 15
+- Turbopack es default en `next dev` y `next build` (sin flag `--turbopack`).
+- `middleware.ts` está deprecado en favor de `proxy.ts`, pero sigue funcionando — Auth0 SDK aún espera `middleware.ts`, mantener este nombre.
+- React 19.2: View Transitions, useEffectEvent, Activity disponibles.
+- React Compiler opcional (no activar por defecto).
+- No usar `Edge Runtime` para middleware (no soportado en `proxy.ts`; mantener Node.js runtime).
+
+## Proceso de negocio: flujo de Cobranzas Canon Chile
+
+### Origen y asignación del caso
+1. Mensualmente, el sistema marca contratos donde la cuota no fue pagada → estado `Moroso`.
+2. La columna `H · Estado` cambia de `Al día` a `Moroso`.
+3. La columna `G · Ejecutivo Asignado` se asigna manualmente o por regla (depende del tipo de propietario y propiedad).
+4. El ejecutivo de cobranza Chile (8 activos) recibe el caso.
+
+### Gestión del ejecutivo
+
+**Acciones disponibles (col `AY · Etapa de cobro`):**
+- `Llamada+WhatsApp+Correo` — gestión multicanal estándar (1,355 casos)
+- `Cobro presencial` — visita a la propiedad (76)
+- `PreAviso DICOM` — notificación previa al reporte (33)
+- `Reporte DICOM` — efectiva ejecución del reporte (39)
+- `En proceso de salida` — el caso ya escaló a salida (33)
+- `Restitución` — gestión por restitución de propiedad (83)
+- `Viene de siniestro` — fue derivado desde siniestros (2)
+
+**Estado resultante (col `AX · TIPIFICACIÓN`):** clasificación del ejecutivo tras la gestión:
+- `Al día` (998), `Sin gestión` (424), `Sin contacto` (191), `Compromiso de pago` (121),
+  `En proceso de salida` (92), `Posible abandono` (70), `SINIESTRO ACTIVO` (59),
+  `Acuerdo de pago` (56), `SINIESTRO NUEVO` (43), `Contacto sin acuerdo` (38),
+  `Incumple acuerdo de pago` (32), `Cliente intencion de pago` (29), `Renuente` (27),
+  `Caso especial` (26), `SUS INACTIVA` (4), `Viene de siniestro` (3), `Confirmación en tesorería` (3)
+
+### Fechas clave de gestión
+
+- `BA · Fecha del Acuerdo / Compromiso` — fecha en que el arrendatario se comprometió a pagar.
+- `BB · Fecha de última gestión` — **KPI crítico para el semáforo** (define cuán reciente fue el último contacto).
+- `BJ/BL/BN · Fecha primera/segunda/tercera visita` + `BK/BM/BO · Observaciones` — visitas presenciales (hasta 3).
+
+### Escalamiento a Siniestros
+
+Cuando el arrendatario acumula deuda significativa, el caso puede escalar al área de Siniestros (uso de garantía/seguro). El cruce se ve en:
+- `AT · compañía de seguros` (insurance_company): Avla, etc.
+- `AU · meses garantizados` (guaranteed_months)
+- `AV · siniestro en sistema` (insurance_process_status): ACTIVE / FINISHED / CANCELED / REJECTED
+- `AW · etapa siniestro sistema` (insurance_process_step): COBRANZA_PRE_JUDICIAL / SALIDA_ACORDADA / COBRANZA_JUDICIAL / NORMALIZADO / DESOCUPADO / AUDIENCIA_DE_CONCILIACION
+
+**Llave de cruce con planilla de Siniestros (Fase 2):** `contract_id` (col A) o `legacy_id` (col E).
+
+## Fuente de datos
+
+### Hoja `CL` (única fuente del dashboard en Fase 1)
+
+- **Sheet ID:** `1tDYKsWGMj40cXlLlHZJI0lgTYqP1GzRTT_2wZL9O9bU`
+- **Range a leer:** `CL!A1:BQ` (incluye 3 filas de headers + datos)
+- **Estructura:**
+  - Fila 1 = grupo (subscription / Ejecutivo Asignado / Contract / Salida / Arrendatario / Detalle Morosidad)
+  - Fila 2 = nombre amigable (lo que ve el usuario)
+  - Fila 3 = campo técnico (lo que viene del DWH)
+  - **Fila 4+ = datos** (6,976 contratos chilenos, ~12% morosos)
+- **Llave primaria:** `A · contract_id`
+
+### Columnas relevantes para el dashboard
+
+#### Identificación / contrato
+| Col | Campo | Notas |
+|---|---|---|
+| A | `contract_id` | llave primaria |
+| E | `legacy_id` | llave de cruce con Redshift/Siniestros |
+| G | `Ejecutivo Asignado` | nullable, ~14% de morosos sin asignar |
+| H | `Estado` | `Al día` (6,156) / `Moroso` (820) |
+| I | `pais` | siempre `Chile` en Fase 1 (filtrar defensivamente) |
+| J | `Tipo Ejecutivo Propiedad` | KAM / VIP / etc. |
+| K | `inicio de contrato` | `init_date` |
+| L | `estado contrato` | `LEASED` / `FINISHED_PROPERLY` |
+| N | `plan PP` | landlord_plan_name |
+| O | `tenant_plan_name` | plan del arrendatario |
+| P | `valor canon` | monto mensual en pesos chilenos |
+| U/V/W | `Nombre/Teléfono/Email AA` | contacto arrendatario |
+| X | `macrozone_name` | comuna (Santiago Centro, Estación Central, etc.) |
+| Y | `full_address` | dirección |
+
+#### Morosidad
+| Col | Campo | Notas |
+|---|---|---|
+| Z | `cuotas morosas` | redundante con AG, priorizar AG |
+| AA | `primer mes moroso` | fecha |
+| AB | `último mes moroso` | fecha |
+| **AC** | **`monto_deuda`** | **Total adeudado en CLP — KPI** |
+| AD | `detalle cuotas morosas` | texto descriptivo |
+| AE | `multa por retrasos` (value_penalty) | CLP |
+| AF | `otras multas` | CLP |
+| **AG** | **`atrasos`** | **Número de cuotas vencidas (1-11)** |
+| AH | `moroso desde` | min_incomes_agreed_date |
+| AI | `retraso actual` | días |
+| AL | `último pago` | fecha |
+| **AM** | **`retraso último pago`** | **Días de mora actual** |
+| AO | `comportamiento de pago` | texto (`> 45`, etc.) |
+
+#### Gestión manual
+| Col | Campo | Notas |
+|---|---|---|
+| **AX** | **`TIPIFICACIÓN`** | estado manual del ejecutivo (19 valores) |
+| AY | `Etapa de cobro` | acción tomada |
+| **BA** | `Fecha del Acuerdo / Compromiso` | nullable |
+| **BB** | **`Fecha de última gestión`** | **Define el semáforo** |
+| BC | `OBSERVACIONES` | texto libre |
+| BE | `DICOM` | boolean |
+| BJ-BO | Visitas (3 visitas × fecha + observación) | nullable |
+| BQ | `Link de Kustomer gestion Canon` | URL |
+
+## Reglas de negocio del dashboard
+
+### Filtro base
+- País = `Chile` (col I)
+- `contract_id` (col A) no nulo
+
+### Separación de portafolio
+- **"Al día"** (col H = `Al día`): mostrar como contexto en KPIs del header, **no detallar** en tablas/gráficos.
+- **"Morosos"** (col H = `Moroso`): foco del dashboard.
+
+### Semáforo de gestión (basado en `BB · Fecha última gestión`)
+
+Cálculo: `días_sin_gestión = hoy - BB`
+
+| Color | Rango | Etiqueta |
+|---|---|---|
+| 🟢 Verde | ≤7 días | "Al día" |
+| 🟡 Amarillo | 8–30 días | "Requiere atención" |
+| 🔴 Rojo | >30 días | "Retrasado" |
+| ⚫ Sin gestión | `BB` es null | "Sin contactar" |
+
+### Casos sin ejecutivo (col G vacía)
+
+- Agruparlos como ejecutivo virtual **"Sin asignar"**.
+- Mostrar tarjeta separada destacando cuántos hay y la deuda total no asignada.
+- No mezclarlos con los 8 ejecutivos reales.
+
+### Datos sucios
+
+Detectar y agrupar en un **banner discreto al final del dashboard**:
+- `TIPIFICACIÓN` = `"al"` (typo, deberia ser "Al día")
+- `Etapa de cobro` numérica (ej. `35733` = serial de fecha mal interpretado)
+- Fechas con año fuera de rango razonable (1990–2030)
+- `contract_id` duplicado
+
+Mostrar conteo + tabla expandible con los casos a revisar.
+
+## KPIs y componentes del dashboard
+
+### Pestaña 1 · Cobranzas (Fase 1 · prioridad)
+
+**Header (4 KPI cards):**
+1. Total contratos en seguimiento (6,976)
+2. Morosos activos (820, X% del portafolio)
+3. Deuda total morosa (suma de AC) en CLP
+4. Sin gestión (casos con BB null)
+
+**Sección "Distribución por tipo":**
+- Pills horizontales con conteo y % por TIPIFICACIÓN top-10
+
+**Sección "Semáforo de gestión":**
+- Barra apilada horizontal con 4 segmentos (verde/amarillo/rojo/sin contactar)
+- Conteo y % en cada segmento
+
+**Sección "Carga por ejecutivo":**
+- Barras horizontales por ejecutivo (8 + "Sin asignar")
+- Eje X: número de casos morosos
+- Tooltip: deuda total CLP, ticket promedio, días promedio sin gestión
+
+**Sección "Etapa de cobro":**
+- Barras horizontales por acción (Llamada+WA+Correo, Presencial, DICOM, etc.)
+
+**Sección "Top comunas":**
+- Top 15 comunas con más morosos
+- Eje X: número de casos, etiqueta con deuda total
+
+**Sección "Casos críticos" (tabla filtrable):**
+- Default: morosos >30d sin gestión + monto >$1M
+- Columnas: contract_id, ejecutivo, comuna, deuda, días sin gestión, tipificación, link Kustomer
+- Búsqueda por contract_id o tenant_name
+- Filtros por ejecutivo, semáforo, tipificación
+
+**Banner de datos sucios al final** (si hay)
+
+### Pestaña 2 · Siniestros (Fase 2 · placeholder)
+
+Placeholder por ahora. En Fase 2 se conectará con Metabase para histórico real.
+
+## Convenciones de código
+
+### Estructura de carpetas
+```
+app/
+  layout.tsx                  Layout raíz con Auth0 wrapper
+  page.tsx                    Pestaña Cobranzas (default)
+  siniestros/page.tsx         Placeholder Fase 2
+  api/auth/[auth0]/route.ts   Auth0 routes
+components/
+  Header.tsx                  Naranja Houm con tabs
+  KpiCard.tsx                 Tarjeta KPI superior
+  SemaphoreBar.tsx            Barra apilada del semáforo
+  ExecutiveLoadChart.tsx      Recharts: barras apiladas
+  TipificacionDistribution.tsx
+  EtapaCobroDistribution.tsx
+  TopComunasChart.tsx
+  CasosCriticosTable.tsx
+  DataIssuesBanner.tsx
+lib/
+  sheets.ts                   Google Sheets client + reader
+  types.ts                    Tipos TS de CobranzaRow
+  business-rules.ts           Reglas (semáforo, clasificación, filtros)
+  utils.ts                    Formateo CLP, fechas, helpers
+middleware.ts                 Auth0 (NO renombrar a proxy.ts aún)
+```
+
+### Naming
+- Variables: `camelCase`
+- Componentes: `PascalCase`
+- Archivos: `kebab-case.ts` para libs, `PascalCase.tsx` para componentes
+- Constantes globales: `UPPER_SNAKE_CASE`
+
+### TypeScript
+- Modo estricto (`strict: true` en tsconfig)
+- Nunca usar `any`. Usar `unknown` + narrowing
+- Tipar TODAS las respuestas de Google Sheets
+- Usar `Date` para fechas, parsear con `date-fns/parseISO`
+
+### Patrones obligatorios
+- Server Components por defecto (Next 16 App Router)
+- `'use client'` solo cuando se necesita interactividad (tablas con filtros, tabs)
+- `export const revalidate = 86400` en `app/page.tsx`
+- Manejo defensivo de nulls: TODA columna de la planilla puede venir vacía
+- Parser de fechas robusto: maneja seriales Excel (números), strings ISO, strings DD/MM/YYYY
+- Formateo CLP: `Intl.NumberFormat('es-CL', { style: 'currency', currency: 'CLP', maximumFractionDigits: 0 })`
+
+### Estilo visual (replicar dash_salidas)
+- Header: bg naranja Houm (`#FF5C00` aprox, validar con dash_salidas)
+- Logo "HOU" arriba a la izquierda
+- Tabs blancas en el header: `Cobranzas | Siniestros | (Resumen General futuro)`
+- Email del usuario + "Cerrar sesión" arriba a la derecha
+- Cards con gradiente sutil de color según tipo:
+  - Total: gris/blanco
+  - En proceso/morosos: azul
+  - Finalizados/al día: verde
+  - Alertas: amarillo
+  - Críticos: rojo
+- Tarjetas con `rounded-2xl`, sombra suave
+- Tipografía: sans serif del sistema (Inter o similar)
+
+## Ejecutivos activos Canon Chile (8)
+
+| Ejecutivo | Casos morosos | Deuda asignada |
+|---|---|---|
+| Sebastian León | 180 | $88.8M |
+| Karen Galindo | 167 | $84.7M |
+| Edward Gutiérrez | 104 | $56.4M |
+| Natalia Osorio | 87 | $42.2M |
+| Alejandra Olmos | 68 | $44.4M |
+| Nazareth Quessep | 53 | $34.4M |
+| David Salvador | 39 | $70.5M (ticket alto, casos KAM) |
+| Vladimir Garcia | 7 | $6.4M |
+
+Más ~115 casos sin asignar = grupo "Sin asignar".
+
+## Variables de entorno
+
+```bash
+# .env.local (NO commitear)
+GOOGLE_SERVICE_ACCOUNT_EMAIL=salidas-reader@houm-salidas.iam.gserviceaccount.com
+GOOGLE_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n"
+GOOGLE_SHEET_ID_COBRANZAS=1tDYKsWGMj40cXlLlHZJI0lgTYqP1GzRTT_2wZL9O9bU
+
+# Auth0 (replicar valores de dash_salidas)
+AUTH0_SECRET=...
+AUTH0_BASE_URL=https://dash-cobranzas.vercel.app  # o tu dominio
+AUTH0_ISSUER_BASE_URL=https://auth.houm.com
+AUTH0_CLIENT_ID=...
+AUTH0_CLIENT_SECRET=...
+```
+
+## Errores comunes a evitar
+
+1. **No saltar las 3 filas de headers de CL**. Datos comienzan en fila 4. El range debe ser `CL!A4:BQ` o leer `A1:BQ` y descartar las primeras 3 filas en el parser.
+2. **Confundir col Z (cuotas morosas) con AG (atrasos)**: son casi redundantes; **priorizar Z**, usar AG solo como cross-check (ver apéndice de segmentación).
+3. **Mezclar "Al día" en gráficos de morosos**: no, el dashboard se enfoca en morosos. "Al día" solo va en el KPI header.
+4. **Tratar `Estado` = `Al día` como ausencia de deuda**: hay casos "Al día" con monto_deuda > 0 si pagaron justo antes del corte. Filtrar por `H = 'Moroso'` para detalle.
+5. **Usar fecha JS sin parseo robusto**: Google Sheets devuelve fechas como strings ISO O como números seriales según la celda. Usar parser que maneje ambos.
+6. **No commitear `.env.local`**: confirmar que está en `.gitignore`.
+7. **No agregar `proxy.ts` y `middleware.ts` simultáneamente**: solo uno. Auth0 v4 usa `middleware.ts`. Mantener ese nombre.
+8. **No leer las hojas auxiliares (`data`, `export`, `Copy of BASE GENERAL`, etc.)**: solo `CL`. Las otras son plumbing de Google Sheets.
+9. **No asumir que `BB · Fecha última gestión` siempre tiene valor**: el 30% de morosos no tiene gestión registrada. Branch explícito en el semáforo.
+10. **No hardcodear "hoy"**: usar `new Date()` en el servidor (UTC) y aclarar zona horaria America/Santiago al comparar fechas.
+
+## Testing manual mínimo
+
+Antes de cada PR:
+1. `npm run build` corre sin errores ni warnings de TS
+2. El dashboard renderiza con datos vivos de Google Sheets
+3. Los 4 KPIs del header tienen valores razonables (820 morosos, ~$495M deuda)
+4. El semáforo suma exactamente igual al total de morosos
+5. La suma de casos por ejecutivo + "Sin asignar" = total morosos
+6. El banner de datos sucios solo aparece si hay casos sucios
+7. Auth0 redirecciona correctamente a `auth.houm.com` para usuarios sin login
+8. Solo emails `@houm.com` pueden acceder
+
+---
+
+## Apéndice · Segmentación por estado de contrato (col L)
+
+### Regla central
+
+Los morosos NO son un universo homogéneo. Tienen comportamiento, prioridad y
+ejecutivos asignados distintos según `estado contrato` (col L). Toda vista que
+exponga monto de deuda o conteo de morosos debe poder **separar dos segmentos**:
+
+| Segmento | Valor col L | Significado | Prioridad |
+|---|---|---|---|
+| **Vigente** | `LEASED` | Contrato activo, arrendatario aún en la propiedad | Foco operativo principal |
+| **Terminado** | `FINISHED_PROPERLY` | Contrato cerrado con saldo impago | Cobranza post-mortem / DICOM |
+| Otro | resto | `CANCELLED`, `IN_PROCESS`, etc. | No tipificado |
+
+Helper canónico: `normalizeEstadoContrato(row.estadoContrato)` en
+`lib/business-rules.ts`. Devuelve `"LEASED" | "FINISHED_PROPERLY" | "OTHER"`.
+
+### Día 5 del mes y cuotas impagas
+
+- El canon vence el **día 5 de cada mes**. Una cuota = un canon mensual impago.
+- La col **Z `cuotas morosas`** es la **fuente principal** del conteo de cuotas
+  (decisión operativa del equipo). La col **AG `atrasos`** funciona como
+  cross-check y se usa sólo cuando Z viene vacía. Como último fallback (Z y AG
+  vacías), el helper `effectiveCuotas` infiere `ceil(montoDeuda / valorCanon)`.
+- Bucket de cuotas (helper `bucketCuotas`):
+  - `1_cuota` — 1 canon impago (situación reciente, recuperable)
+  - `2_3_cuotas` — 2-3 cánones (requiere atención)
+  - `4_6_cuotas` — 4-6 cánones (crítico)
+  - `7_mas_cuotas` — 7+ cánones (severo, candidatos a DICOM o restitución)
+
+### Antigüedad de la mora
+
+Helper `edadMoraDias(primerMesMoroso, today)` calcula días entre col AA y "hoy"
+en Santiago. Bucket `bucketEdadMora`:
+
+| Bucket | Rango |
+|---|---|
+| `0_30` | 0–30 días |
+| `31_90` | 31–90 días |
+| `91_180` | 91–180 días |
+| `181_365` | 181–365 días |
+| `365_mas` | > 365 días |
+
+Especialmente relevante en `FINISHED_PROPERLY` para distinguir cierres recientes
+de deudas heredadas.
+
+### Layout obligatorio del dashboard
+
+La pestaña Cobranzas se organiza en **4 tabs internos** (componente
+`SegmentacionTabs`):
+
+1. **Resumen** — KPIs globales, semáforo, pirámides side-by-side, carga
+   ejecutivo apilada por segmento, top comunas apilado.
+2. **Vigentes (LEASED)** — KPIs específicos LEASED, pirámide, scatter cuotas vs
+   deuda, carga ejecutivo (sólo LEASED), top comunas, top 20 deudores.
+3. **Terminados (FINISHED)** — KPIs específicos FINISHED (incluye edad mora
+   mediana y ratio multa/deuda), pirámide, histograma edad mora, scatter,
+   carga ejecutivo (sólo FINISHED), top comunas, top 20 deudores.
+4. **Casos críticos** — `CasosCriticosTable` con filtros por segmento, bucket
+   de cuotas, ejecutivo, semáforo, tipificación y toggle "sólo sin asignar".
+
+Antes de los tabs siempre va: subheader, banner global de sin asignar, 3 KPI
+cards (Al día / Morosos LEASED / Morosos FINISHED).
+
+### Paleta oficial de segmentos
+
+Definida en `lib/colors.ts`:
+
+| Segmento / Bucket | Hex | Uso |
+|---|---|---|
+| LEASED accent | `#185FA5` | KPIs Vigentes, barras Vigente apilada |
+| LEASED soft bg | `#F2F8FE` | Fondo de KpiSegmentoCard variant=leased |
+| FINISHED accent | `#993C1D` | KPIs Terminados, barras Terminado apilada |
+| FINISHED soft bg | `#FDF6F2` | Fondo de KpiSegmentoCard variant=finished |
+| Cuota 1 | `#97C459` | Verde lima, bucket más recuperable |
+| Cuota 2-3 | `#EF9F27` | Naranja, atención |
+| Cuota 4-6 | `#D85A30` | Coral, crítico |
+| Cuota 7+ | `#A32D2D` | Rojo profundo, severo |
+| Alerta sin asignar | `#FAEEDA` / `#BA7517` | Banner de casos huérfanos |
+
+No introducir colores ad-hoc: extender `COLORS` en `lib/colors.ts`.
+
+### Sin asignar (ejecutivo virtual)
+
+Los casos sin `Ejecutivo Asignado` (col G vacía) se agrupan bajo el ejecutivo
+virtual `SIN_ASIGNAR`. Banner global suma LEASED+FINISHED; los tabs de cada
+segmento muestran banner contextual sólo si su recuento es > 0.
+
+### Helpers de agregación (lib/business-rules.ts)
+
+| Helper | Devuelve |
+|---|---|
+| `computeSegmentoStats(rows, segmento, today)` | `SegmentoStats` con casos, deuda, promedios, medianas, distribución y sin asignar |
+| `computeTopDeudores(rows, segmento, n, today)` | Top N `TopDeudor[]` del segmento |
+| `computeCuotasDistribution(rows)` | `CuotasBucketStat[]` |
+| `computeEdadMoraDistribution(rows, today)` | `EdadMoraBucketStat[]` |
+| `computeExecutiveLoadsBySegmento(rows)` | `ExecutiveBySegmento[]` con desglose LEASED / FINISHED / OTHER |
+| `computeTopComunasBySegmento(rows, n)` | `ComunaBySegmento[]` apilado por segmento |
+| `filterSegmento(rows, segmento)` | Sólo morosos del segmento |
+
+Todas las funciones son puras y reciben `today: Date = todayInSantiago()`.
+
+---
+
+## Apéndice · Lógica de Exposición a Garantía
+
+Cada moroso tiene un estado de garantía calculado desde dos columnas:
+
+- **AT** (`compañia de seguros`): aseguradora externa — `Avla`, `Houm`, o vacío
+- **AU** (`meses garantizados`): cuántos meses de canon cubre la póliza — `0`, `6`, `12`, `24`, `36`, o vacío
+
+### 5 estados de garantía
+
+| Estado | Condición | Significado |
+|---|---|---|
+| `GARANTIA_INDEFINIDA` | AU vacío | Dato faltante, requiere auditoría manual |
+| `SIN_GARANTIA` | AU = 0 explícito | Decisión de negocio sin cobertura |
+| `CON_MARGEN` | AU > 0 y Z < AU | Cobertura disponible (saludable) |
+| `AGOTADA` | AU > 0 y Z = AU | Consumió toda la garantía (límite exacto) |
+| `EXCEDIDA` | AU > 0 y Z > AU | Pasó el límite — pérdida certera |
+
+Helper canónico: `clasificarGarantia(cuotasMorosas, mesesGarantizados)` en
+`lib/business-rules.ts`. Para esta lógica se usa **estrictamente la col Z**
+(`row.cuotasMorosas`), no el helper `effectiveCuotas` con fallback — porque
+comparamos columnas literales de la planilla.
+
+### Fórmulas clave (en CLP)
+
+Sea P = `valorCanon`, Z = `cuotasMorosas` (col Z), AU = `mesesGarantizados`.
+
+- **Ya cubierto** = `P × min(Z, AU)` → helper `montoCubiertoPorGarantia`
+- **Descubierto** (caso EXCEDIDA) = `P × max(0, Z − AU)` → helper `montoDescubiertoPorCaso`
+- **Descubierto** (caso INDEFINIDA o SIN_GARANTIA) = `montoDeuda` completo (col AC)
+- **Margen futuro** = `P × max(0, AU − Z)` → helper `margenCoberturaDisponible`
+- **"Dinero en la calle"** = Σ descubierto a través de todos los estados
+
+### KPIs estrella
+
+- **Dinero en la calle**: total descubierto consolidado (LEASED + FINISHED). Card destacada `bg-red-50 border-l-red-600` en el tab Resumen.
+- **Distribución por aseguradora**: chips horizontales (Avla / Houm / Sin aseguradora) con conteo y % del segmento.
+
+### Helpers de agregación
+
+| Helper | Devuelve |
+|---|---|
+| `computeExposicionGarantia(rows, segmento)` | `ExposicionGarantiaStats` con totales, conteos por estado y desglose por aseguradora |
+| `computeCasosGarantiaIndefinida(rows, today)` | `CasoGarantiaAuditoria[]` con todos los casos donde AU está vacía |
+| `computeCasosGarantiaCritica(rows, today)` | `CasoGarantiaAuditoria[]` con casos AGOTADA + EXCEDIDA, ordenados por `montoExcedente` desc |
+
+### Reglas operacionales
+
+- Los casos `GARANTIA_INDEFINIDA` típicamente tienen aseguradora asignada pero
+  les falta el dato AU. Se exponen en tabla dedicada (Dialog con CSV export)
+  para auditoría manual del equipo.
+- Los casos `EXCEDIDA` + `AGOTADA` son foco de Finanzas: pérdida certera. Se
+  exponen en otra tabla con columnas extra (`meses_garantizados`,
+  `cuotas_excedentes`, `monto_excedente_clp`, `edad_mora_dias`).
+- En `FINISHED_PROPERLY` el "margen futuro" es informativo (no se acumulará
+  más deuda) pero se mantiene visible para detectar capacidad no usada.
+- Layout: el componente `ExposicionGarantia` vive en el **tab Resumen** como
+  vista comparativa LEASED vs FINISHED, debajo del banner `DineroEnLaCalleCard`
+  y arriba de las pirámides de cuotas.
+
+### Paleta
+
+Definida en `lib/colors.ts` bajo `COLORS.garantia`:
+
+| Estado | Hex |
+|---|---|
+| `indefinida` | `#888780` (gris) |
+| `sinGarantia` | `#EF9F27` (ámbar) |
+| `conMargen` | `#97C459` (verde) |
+| `agotada` | `#D85A30` (coral) |
+| `excedida` | `#A32D2D` (rojo) |
+
+---
+
+## Apéndice · Acumulado de casos deudores (pestaña Metabase)
+
+Visualización dedicada a morosos **LEASED**, distribuidos por **edad de mora**
+(meses calendario desde el primer mes moroso, col AA). Vive en
+`app/metabase/page.tsx` y se renderiza ARRIBA del placeholder existente. Lee de
+la hoja `CL` igual que el resto del dashboard (la pestaña se llama Metabase por
+convención de producto, no por su fuente).
+
+### Lógica
+
+- Universo: morosos con `estadoContrato = LEASED` y país Chile.
+- Eje X: porcentaje del total LEASED moroso (escala fija `[0, 100]`).
+- Eje Y: bucket de edad de mora (`Mes 1` … `Mes 7-12`).
+- Cada barra es apilada en 3 segmentos: `CON_GARANTIA` / `SIN_GARANTIA` /
+  `INDEFINIDA` (versión simple a 3 estados de la clasificación de garantía).
+- Interacción: click en un segmento abre el `Dialog` con la tabla detalle
+  pre-filtrada por bucket + garantía. Click en el resumen de abajo abre la
+  tabla del bucket completo sin filtro de garantía.
+
+### Fórmula clave
+
+```ts
+edad_mora_meses =
+  (hoy.getUTCFullYear() − AA.getUTCFullYear()) × 12
++ (hoy.getUTCMonth() − AA.getUTCMonth())
++ 1
+```
+
+Mes 1 = entró a morosidad este mes. Si AA viene vacía, el caso queda en
+bucket `Sin AA` y solo aparece si existen registros con ese estado.
+
+### Diferencia con cuotas morosas (Z)
+
+Edad de mora ≠ cuotas morosas. Coinciden en ~95% de casos pero hay morosos
+crónicos que pagan intermitentemente: `Z = 1` pero llevan 12 meses entrando y
+saliendo de morosidad. La edad detecta esos casos crónicos vía AA; Z no.
+**Para este módulo usar siempre AA**, no Z.
+
+### Helpers nuevos en `lib/business-rules.ts`
+
+| Helper | Devuelve |
+|---|---|
+| `edadMoraMeses(AA, today)` | `number \| null` — meses desde AA hasta hoy (Mes 1 mínimo) |
+| `edadMoraMesBucket(AA, today)` | `EdadMoraMesBucket` |
+| `estadoGarantiaSimple(AU)` | `'CON_GARANTIA' \| 'SIN_GARANTIA' \| 'INDEFINIDA'` |
+| `computeAcumuladoLeased(rows, today)` | `AcumuladoLeasedResult` con conteo + deuda por bucket × garantía |
+| `projectCasosAcumuladoLeased(rows, today)` | `CasoAcumuladoDetalle[]` proyección para la tabla detalle |
+
+### Tipos relacionados (`lib/types.ts`)
+
+- `EdadMoraMesBucket = 'Mes 1' | 'Mes 2' | 'Mes 3' | 'Mes 4-6' | 'Mes 7-12' | 'Sin AA'`
+  (distinto de `EdadMoraBucket` por días, que vive en el módulo de
+  segmentación).
+- `EstadoGarantiaSimple = 'CON_GARANTIA' | 'SIN_GARANTIA' | 'INDEFINIDA'`
+  (simplificación a 3 estados del `EstadoGarantia` original a 5 estados).
+- `AcumuladoBucketRow`, `AcumuladoLeasedResult`, `CasoAcumuladoDetalle`.
+
+### Tabla detalle (`DetalleCasosBucket`)
+
+Columnas: contract_id, arrendatario, comuna, canon, cuotas (Z), edad mora
+(meses), deuda, aseguradora, meses garantizados (AU), estado garantía,
+ejecutivo, link Kustomer. Sort default por deuda descendente. Filtros:
+búsqueda libre, aseguradora, estado de garantía. Paginación 50. Filas
+`INDEFINIDA` con fondo ámbar sutil para destacar que requieren auditoría.
+Export CSV con BOM UTF-8 y nombre `acumulado-leased_<bucket>_<garantia>_<fecha>.csv`.
+
+### Cifras de referencia (Mayo 2026)
+
+- ~79% de los morosos LEASED son del **Mes 1** (entraron este mes).
+- ~11% del Mes 2.
+- ~3% Mes 3, ~3% Mes 4-6, ~4% Mes 7-12.
+- Del Mes 1, ~37% tienen garantía indefinida (carga temprana de data).
+
+### Restricciones
+
+- No tocar la pestaña Cobranzas. Este módulo es exclusivo de Metabase.
+- No agregar librerías. Recharts + shadcn Dialog + lucide-react alcanzan.
+- Eje X fijo `[0, 100]` para que la dominancia de Mes 1 sea visible.
+- Mantener `export const revalidate = 86400` en `app/metabase/page.tsx`.
+- Funciona con dataset vacío: muestra "Sin morosos LEASED para mostrar".
+
+---
+
+## Pestaña Siniestros · planilla independiente
+
+Universo: ~122 casos Chile en planilla **"Siniestros Regional"**
+(`GOOGLE_SHEET_ID_SINIESTROS`). Mucho menor que cobranzas (~6.976) porque solo
+entran los casos donde ya escaló el problema. Vive en `/siniestros` y reutiliza
+la lógica de garantía existente del módulo de Cobranzas.
+
+### ⚠ Bug histórico de headers de la planilla Siniestros
+
+Los nombres de la fila 1 (etiquetas amigables) NO coinciden con los datos
+reales de la fila 2 (campos técnicos). **El acceso se hace siempre por índice
+de columna**, no por nombre. Mapeo verificado en los datos:
+
+| Letra | Índice | Lo que dice fila 1 | Lo que REALMENTE hay |
+|---|---:|---|---|
+| AU | 46 | "meses garantizados" | Teléfonos de administración (descartado) |
+| **AV** | **47** | "siniestro en sistema" | **Aseguradora real** (Avla / Houm) |
+| **AW** | **48** | "etapa siniestro sistema" | **Meses garantizados real** (0 / 6 / 12) |
+
+No "limpiar" estos índices renombrando: están atados a la realidad de la
+planilla, no a su documentación. En `lib/sheets.ts` está documentado en el
+JSDoc de `SIN_COL`.
+
+### Mapeo de columnas (hoja `CL` de la planilla Siniestros)
+
+| Col | Concepto | Campo en `SiniestroRow` |
+|---|---|---|
+| A | contract_id | `contractId` |
+| G | ejecutivo | `ejecutivo` |
+| H | Estado siniestro | `estadoSiniestro` (`Siniestros` / `Finalizado` / `Moroso` / `Al día`) |
+| I | país | `pais` (filtrar `'Chile'`) |
+| K | estado contrato | `estadoContrato` (`LEASED` / `FINISHED_PROPERLY`) |
+| O | canon mensual | `canon` |
+| T | tenant_name | `tenantName` |
+| W | comuna | `comuna` |
+| Y | cuotas morosas | `cuotasMorosas` (equivalente a Z de cobranzas) |
+| Z | primer mes moroso | `primerMesMoroso` (equivalente a AA de cobranzas) |
+| AA | último mes moroso | `ultimoMesMoroso` |
+| AB | monto deuda | `montoDeuda` (equivalente a AC de cobranzas) |
+| AD | multa | `multa` |
+| **AV** | **aseguradora** | `aseguradora` |
+| **AW** | **meses garantizados** | `mesesGarantizados` |
+| BD | tipo siniestro | `tipoSiniestro` |
+| BE | etapa siniestro | `etapaSiniestro` |
+| BN | link Kustomer siniestro | `linkKustomer` |
+
+### Segmentación principal
+
+Dos segmentos focales, paralelos a los de Cobranzas:
+
+1. **`SINIESTRO_ACTIVO_LEASED`**: `H='Siniestros' AND K='LEASED'` (~42 casos).
+2. **`SINIESTRO_FINALIZADO_FINISHED`**: `H='Finalizado' AND K='FINISHED_PROPERLY'` (~25 casos).
+
+El resto (Moroso / Al día) entra como "en transición" en el header pero no en
+los bloques principales.
+
+### Análisis de garantía
+
+Reutiliza los 5 estados (`GARANTIA_INDEFINIDA` / `SIN_GARANTIA` /
+`CON_MARGEN` / `AGOTADA` / `EXCEDIDA`) y los helpers
+`clasificarGarantia`, `montoCubiertoPorGarantia`, `montoDescubiertoPorCaso` ya
+definidos en `lib/business-rules.ts`. **No definir funciones paralelas.**
+
+Dinero en la calle = Σ descubierto a través de los dos segmentos. Fórmula
+idéntica al módulo de Cobranzas, solo cambian las letras de columna:
+
+- Y = cuotas morosas (col Y, no Z)
+- AW = meses garantizados (col AW, no AU)
+- AB = monto deuda (col AB, no AC)
+
+### Helpers nuevos en `lib/business-rules.ts`
+
+| Helper | Devuelve |
+|---|---|
+| `segmentoSiniestro(row)` | `SegmentoSiniestro \| null` |
+| `siniestroExecutive(row)` | nombre o `"Sin asignar"` |
+| `filterSiniestrosChile(rows)` | filas Chile (defensivo) |
+| `computeSiniestrosExposicion(rows, segmento)` | `SiniestrosExposicionStats` |
+| `computeSiniestrosKpis(rows)` | composición del portafolio para el header |
+| `projectCasosSiniestroAuditoria(rows, variant)` | proyección para los dialogs |
+| `projectSiniestrosActivos(rows)` | proyección para la tabla operacional |
+
+### Diferencias clave vs Cobranzas
+
+- Universo mucho menor: ~122 vs ~6.976.
+- Cuotas promedio mayores (~3,5 vs ~1,5): los casos solo escalan cuando ya
+  llevan varias cuotas impagas.
+- Multas casi iguales a la deuda (~$84M vs ~$84M): paridad.
+- `EstadoSiniestro` (col H) NO es la misma columna de morosidad de Cobranzas
+  ni se compara contra ella. Son procesos distintos.
+- `Finalizado` = proceso cerrado, NO implica que se cobró.
+- Lectura desde una planilla independiente (`GOOGLE_SHEET_ID_SINIESTROS`).
+  La Service Account es la misma que la de Cobranzas.
+
+### Pirámide de meses de incurrencia
+
+Módulo `PiramideSiniestrosIncurrencia` muestra, para los **siniestros
+activos LEASED** (col H = `Siniestros`, col K = `LEASED`), cuándo
+incurrieron en el proceso.
+
+**Lógica de incurrencia**: la planilla refleja un siniestro al mes
+siguiente de la primera mora. Por lo tanto:
+
+```
+mes_incurrencia = primer_mes_moroso (col Z) + 1 mes
+```
+
+Casos sin `primer_mes_moroso` se descartan silenciosamente del módulo
+(suelen ser <1% del universo). Si en el futuro hay que mostrar también
+"Sin fecha" como bucket aparte, basta extender
+`computeSiniestrosPorMesIncurrencia`.
+
+**Helpers en `lib/business-rules.ts`**:
+
+| Helper | Devuelve |
+|---|---|
+| `mesIncurrenciaSiniestro(primerMesMoroso)` | `Date \| null` (+ 1 mes UTC) |
+| `computeSiniestrosPorMesIncurrencia(rows, today)` | `SiniestroIncurrenciaBucket[]` cronológico ascendente |
+
+Cada bucket incluye `count`, `pct`, `deudaTotal`, `mesesEnProceso` y los
+top 5 deudores (por `montoDeuda` desc) para el panel lateral del componente.
+
+**UI**:
+
+- Barras horizontales (ancho proporcional al máximo del universo) en grilla
+  7/12. Más antiguo arriba, color rojo → naranja → naranja claro según
+  meses en proceso.
+- Panel lateral 5/12 con detalle del bucket bajo el cursor (o el más
+  antiguo por default): mes de primera mora (Z), mes de incurrencia, meses
+  en proceso, casos, deuda y top deudores con link a Kustomer.
+
+### Restricciones
+
+- No tocar la pestaña Cobranzas, Resumen, Metabase ni el módulo Exposición a
+  Garantía existentes.
+- Reutilizar `clasificarGarantia` + helpers de garantía. Prohibido duplicar.
+- No agregar librerías. Recharts + shadcn Dialog + lucide-react alcanzan.
+- `revalidate = 86400` en `app/siniestros/page.tsx`.
+- Si la lectura falla o la planilla viene vacía, mostrar mensaje
+  "No se pudo leer la planilla de siniestros..." con instrucciones de
+  permisos / env var.
+
+## Apéndice 3 · Pestaña Metabase · módulo Recovery Rate
+
+### Fuente
+
+Planilla `GOOGLE_SHEET_ID_METABASE`, hoja **`recover_rate`** (con underscore,
+no "recover rate"). Mismo Service Account que el resto del dashboard.
+
+### Estructura de la hoja
+
+| Col | Header | Significado |
+|---|---|---|
+| A | `themonth` | Snapshot ETL (fecha de generación). **Se ignora.** |
+| B | `theday` | Día del corte (serial Excel). |
+| C | `day_number` | Día del ciclo (1..31). |
+| D | `unpaid_per_day` | Contratos morosos restantes ese día. |
+
+⚠️ **La cohorte real se identifica por `YYYY-MM` extraído de `theday` (UTC)**,
+NO por `themonth`. Verificado inspeccionando los datos: hay 12 cohortes
+mensuales con cobertura completa día-a-día (mayo 2025 → abril 2026 al momento
+de la implementación inicial).
+
+### Concepto del proceso
+
+A inicios de cada mes se "acumulan" los morosos del corte. Día a día la
+mayoría se pone al día. La curva `unpaid_per_day` parte alta y baja
+exponencialmente. Esto se mide para entender la **tasa de recuperación** y la
+**velocidad** del proceso.
+
+### Fórmulas clave
+
+Por cada cohorte mensual:
+
+- **% recuperado en día N** = `(unpaid_día_1 − unpaid_día_N) / unpaid_día_1 × 100`
+- **Tasa de recuperación final** = `% recuperado en último día`
+- **Día al X%** = primer `day_number` donde la curva acumulada ≥ X
+- **Días promedio de pago** (centroide ponderado) =
+  `Σ (day_number × pagados_ese_día) / Σ pagados`
+  donde `pagados_ese_día = unpaid_día_(d−1) − unpaid_día_d`
+
+Para el horizonte (3/6/12 últimas cohortes):
+
+- **Tasa promedio** = promedio simple de las tasas finales del horizonte
+- **Día al 50% promedio** / **Día al 90% promedio** = promedio simple (ignora
+  nulls cuando una cohorte no alcanza el umbral)
+- **Mejor / peor mes** = max / min `recoveryRatePct` del horizonte
+
+### Helpers en `lib/business-rules.ts`
+
+| Helper | Devuelve |
+|---|---|
+| `aggregateRecoveryByMonth(rows)` | `RecoveryMonthStats[]` ordenado cronológicamente |
+| `monthRecoveryStats(monthKey, rows)` | Curva + métricas de una cohorte |
+| `computeRecoveryAggregate(allMonths, horizon)` | Toma últimas N cohortes, agrega KPIs y `averageCurve` |
+
+### Componentes en `components/metabase/`
+
+- `RecoverySection.tsx` (client wrapper, toggle de modo + filtros)
+- `RecoveryKpiCards.tsx` (8 cards con explicación de cada métrica)
+- `RecoveryRateChart.tsx` (LineChart Recharts: una línea por cohorte +
+  promedio bold punteado en negro)
+- `RecoveryMensualTable.tsx` (tabla cronológica con delta vs mes anterior)
+
+### Modos de visualización
+
+`RecoverySection` soporta dos modos (`RecoveryViewMode`):
+
+- **Horizonte**: muestra las últimas N cohortes según `RecoveryHorizon` ∈
+  {3, 6, 12}. Lógica detrás de `computeRecoveryAggregate(allMonths, horizon)`.
+- **Mensual**: el usuario selecciona libremente uno o varios meses con
+  chips. Lógica detrás de `computeRecoveryAggregateForMonths(allMonths,
+  selectedKeys)`. Las KPI cards adaptan los labels (singular vs promedio)
+  cuando hay exactamente una cohorte seleccionada.
+
+Ambas rutas delegan en `computeRecoveryAggregateRaw(months, viewMode,
+horizon?)`, que es la función pura que arma el `RecoveryAggregate`.
+
+Atajos en modo Mensual: botones **Todos · Ninguno · Últimos 3 · Últimos 6**.
+
+### Sub-curva "Equipo de cobranzas" (base día 5)
+
+El equipo de cobranzas empieza a procesar los casos a partir del **día 5**
+del ciclo (los días 1-4 son pagos "naturales" o tardíos sin gestión).
+Para medir la performance específica del equipo se calcula una segunda
+sub-curva normalizada a esa base.
+
+- Constante en `business-rules.ts`: `COBRANZAS_BASE_DAY = 5`.
+- Helper `statsFromBaseDay(sortedRows, baseDay)` arma un
+  `RecoverySubCurveStats` con los mismos campos que la curva total pero
+  filtrando `dayNumber ≥ baseDay`. `unpaid_día_baseDay` se convierte en la
+  nueva base de los cálculos.
+- `monthRecoveryStats` invoca el helper dos veces: una con `baseDay=1`
+  (curva total, exposed como campos planos) y otra con `baseDay=5` (expuesta
+  como `fromDay5`).
+- `RecoveryAggregate` agrega los promedios del horizonte:
+  `avgRecoveryRatePctFromDay5`, `avgDayToFiftyPctFromDay5`,
+  `avgDayToNinetyPctFromDay5`, `avgDaysToPayFromDay5Horizon`, y
+  `averageCurveFromDay5`.
+
+**UI**:
+
+- El chart suma una segunda línea bold **naranja Houm sólida** ("Equipo
+  cobranzas (base día 5)") junto al promedio negro punteado existente.
+- Las KPI cards se dividen en dos bloques: **Recuperación total (base día
+  1)** y **Equipo de cobranzas (base día 5)**.
+- La tabla mensual agrega columnas `Stock día 5`, `Tasa cobranza`
+  (destacada en naranja) y los `Día al 50%/90%` se reportan **base día 5**
+  para reflejar la velocidad del equipo (no del pago natural).
+
+Si más adelante se quiere parametrizar el día de inicio (ej. día 7 o día
+10), basta exponer `COBRANZAS_BASE_DAY` como prop de `RecoverySection` y
+recomputar `fromDay5` con el valor elegido.
+
+### Reorganización de pestañas (2026-05)
+
+La pestaña antes llamada **Metabase** (`/metabase`) pasó a llamarse
+**Recovery Rate** y se sirve en `/recovery-rate`. Sólo contiene el módulo de
+recovery rate (curvas de recuperación día a día).
+
+El módulo **Acumulado de casos deudores** se movió a una nueva pestaña
+**Mora Mes 1** (`/mora-mes-1`), donde convive con el nuevo módulo de
+distribución de mora por edad descrito en el Apéndice 4.
+
+## Apéndice 4 · Pestaña Mora Mes 1 · módulo Distribución por edad
+
+### Fuente
+
+Planilla `GOOGLE_SHEET_ID_METABASE`, hoja **`mora_mes_1`**.
+
+### Estructura de la hoja
+
+| Col | Header | Significado |
+|---|---|---|
+| A | `themonth` | Serial Excel del **primer día del mes** real |
+| B | `mora_mes_1` | % portafolio con 1 mes de mora |
+| C | `mora_mes_2` | % portafolio con 2 meses de mora |
+| ... | ... | ... |
+| Z | `mora_mes_25` | % portafolio con 25 meses de mora |
+
+A diferencia de `recover_rate`, acá `themonth` SÍ refleja el mes real
+(primer día). Los valores vienen en **escala 0-100** (ej. `1.41` = 1,41%).
+
+La hoja viene ordenada del más reciente al más antiguo; se invierte al
+parsear para tener orden cronológico ascendente.
+
+### Concepto
+
+Para cada cohorte mensual, la fila muestra la **distribución del portafolio
+por edad de mora**:
+
+- `mora_mes_1` = entradas nuevas (1 cuota impaga).
+- `mora_mes_2-3` = casos en gestión activa.
+- `mora_mes_4-12` = mora "media" (típicamente con procesos judiciales o
+  acuerdos de pago).
+- `mora_mes_13+` = mora "muerta" (casos antiguos que arrastran).
+
+Sumar todas las edades = % total del portafolio que está moroso en ese mes.
+
+### Buckets
+
+Para mantener legible el chart, se agrupan en 6 buckets fijos definidos en
+`MORA_BUCKETS` (`lib/business-rules.ts`):
+
+| Bucket | Rango edades | Color |
+|---|---|---|
+| `1` | 1 mes | verde |
+| `2` | 2 meses | ámbar |
+| `3` | 3 meses | naranja |
+| `4-6` | 4 a 6 meses | rojo |
+| `7-12` | 7 a 12 meses | morado |
+| `13+` | 13 a 25 meses | gris oscuro |
+
+Si más adelante se quieren reconfigurar los buckets, basta editar
+`MORA_BUCKETS` — el chart y la tabla se actualizan solos.
+
+### Helpers en `lib/business-rules.ts`
+
+| Helper | Devuelve |
+|---|---|
+| `aggregateMoraMes1(rows)` | `MoraMes1Row[]` cronológico |
+| `computeMoraMes1Aggregate(allMonths, horizon)` | Aggregate con buckets, KPIs y tendencia |
+
+`horizon` ∈ `{ 3, 6, 12, 'all' }`.
+
+`trendPpPerMonth` es la pendiente (puntos porcentuales por mes) de una
+regresión lineal simple sobre el `total` de los meses del horizonte. Se
+considera "estable" si `|trendPpPerMonth| < 0.005`.
+
+### Componentes en `components/mora-mes-1/`
+
+- `MoraMes1Section.tsx` (client wrapper con toggles)
+- `MoraMes1KpiCards.tsx` (5 KPIs: total, entradas nuevas, crítica, tendencia,
+  mejor / peor mes, mora 2-3 meses)
+- `MoraMes1Chart.tsx` (4 vistas: buckets / por edad / total / stacked)
+- `MoraMes1Table.tsx` (heatmap-like con buckets como columnas)
+
+### Vistas del chart
+
+| Vista | Qué muestra | Cuándo usar |
+|---|---|---|
+| `buckets` | 6 líneas (una por bucket) | Default. Visión rápida y legible |
+| `stacked` | Stacked area por bucket | Para ver composición y total apilado |
+| `total` | Una sola línea con la mora total | Para ver tendencia macro sin ruido |
+| `by-age` | Líneas individuales mes 1..12 | Deep-dive (Recharts permite ocultar líneas) |
+
+### Restricciones
+
+- No tocar el módulo Acumulado de Casos Deudores ni Recovery Rate al editar
+  Mora Mes 1. Cada pestaña tiene su propio archivo de página.
+- Reutilizar `formatPct` de `lib/format.ts` con 2 decimales — los valores
+  son pequeños (~1-3%) y necesitan precisión.
+- Si `GOOGLE_SHEET_ID_METABASE` falta o la hoja no es legible, mostrar
+  banner amber arriba pero seguir renderizando el resto de la página.
+
+### Restricciones
+
+- No tocar el módulo Acumulado de Casos Deudores ya existente en
+  `app/metabase/page.tsx`. Recovery va por arriba como protagonista.
+- No duplicar fetchers. La página obtiene `getCobranzasRows()` y
+  `getRecoveryRateRows()` en paralelo con `Promise.all`.
+- Si `GOOGLE_SHEET_ID_METABASE` falta o la hoja no se puede leer, mostrar
+  banner amber arriba pero no romper la página: el aggregate queda vacío y
+  `RecoverySection` renderiza un placeholder.
